@@ -12,21 +12,24 @@ struct FolderWorkerChecks {
             }
             exit(FolderCheck.runHelper())
         }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("FolderCheck-" + UUID().uuidString)
         func check(_ expected: InputIssue, _ input: String) throws {
-            do { _ = try FolderCheck.validate(input) }
+            do { _ = try FolderCheck.validate(input, relativeTo: base.path) }
             catch let issue as InputIssue where issue == expected { return }
             throw NSError(domain: "FolderCheckTest", code: 1)
         }
 
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent("FolderCheck-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: base) }
         let literal = base.appendingPathComponent(" 中文 🎵 % # ' ")
         try FileManager.default.createDirectory(at: literal, withIntermediateDirectories: false)
-        let validated = try FolderCheck.validate(literal.path)
-        precondition(validated == literal.path)
+        let validated = try FolderCheck.validate(literal.path, relativeTo: base.path)
+        precondition(validated == PathDestination(path: literal.path, isDirectory: true))
         try check(.missing, base.appendingPathComponent("missing").path)
-        try check(.relative, "folder")
+        let file = base.appendingPathComponent("Source.swift")
+        try Data().write(to: file)
+        let target = try FolderCheck.validate(" 'Source.swift':42:9 ", relativeTo: base.path)
+        precondition(target == PathDestination(path: file.path, isDirectory: false))
         try check(.inaccessible, "/" + String(repeating: "a", count: Int(PATH_MAX)))
 
         setenv("FINDER_TEST_SLEEP_IN_HELPER", "1", 1)
@@ -35,9 +38,9 @@ struct FolderWorkerChecks {
         let elapsed = ProcessInfo.processInfo.systemUptime - start
         unsetenv("FINDER_TEST_SLEEP_IN_HELPER")
         precondition(elapsed >= 1.8 && elapsed < 4)
-        let recovered = try FolderCheck.validate(base.path)
-        precondition(recovered == base.path)
-        print("worker=6/6 (literal path, missing, relative, length, simulated hang, immediate recovery)")
+        let recovered = try FolderCheck.validate(base.path, relativeTo: base.path)
+        precondition(recovered.path == base.path && recovered.isDirectory)
+        print("worker=6/6 (literal folder, missing, relative file and source location, length, simulated hang, immediate recovery)")
         print(String(format: "worker_timeout_seconds=%.2f", elapsed))
     }
 }

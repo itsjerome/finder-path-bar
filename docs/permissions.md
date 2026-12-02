@@ -22,7 +22,7 @@ The screenshots show the English labels on the test Mac. System Settings display
 
 ## Make your first copy
 
-Choose **Check Again** from the app’s menu bar icon. Open a local folder in Finder, switch to List view with **⌘2**, and leave about 40 points below the window. Select a file, click **Copy File Path**, and paste into an empty text document. The pasted path should end with the selected filename.
+Choose **Check Again** from the app’s menu bar icon. Open a local folder in any Finder view. Select a file, click **Copy File Path**, and paste into an empty text document. The pasted path should end with the selected filename. Select a second item while holding **Command** to try copying both paths, one per line.
 
 If the menu still reports a missing permission, quit the app and reopen the same copy. A local development build can require fresh permission after an update. Check the two entries above for the copy you now use.
 

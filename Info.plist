@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.1</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSMultipleInstancesProhibited</key>
@@ -29,7 +29,7 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Finder Path Bar reads the current folder and selected item paths in Finder. When you choose Go, it opens the folder in the same Finder window.</string>
+    <string>Finder Path Bar reads the current folder and selected paths. When you choose Go, it opens a folder or reveals a file in Finder.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

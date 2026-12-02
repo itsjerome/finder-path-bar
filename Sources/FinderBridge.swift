@@ -20,7 +20,27 @@ struct FinderReading: Equatable, Codable {
     let bounds: CGRect     // Quartz points, origin at the main display's upper left.
     let path: String
     let view: FinderView
-    var selection: FinderSelection? = nil
+    var selection: [FinderSelection] = []
+
+    var displayedPath: String {
+        if selection.count > 1 {
+            return String.localizedStringWithFormat(NSLocalizedString("%ld items selected in %@", comment: ""),
+                                                     selection.count, path)
+        }
+        return selection.first?.path ?? path
+    }
+
+    func clipboardText(browsingFolder: Bool) -> String {
+        if browsingFolder {
+            // In column view, selecting a folder also changes the window target.
+            if view == .column, selection.count == 1, let item = selection.first,
+               item.kind == .folder, item.path == path {
+                return URL(fileURLWithPath: path).deletingLastPathComponent().path
+            }
+            return path
+        }
+        return selection.isEmpty ? path : selection.map(\.path).joined(separator: "\n")
+    }
 
     func sameContext(as other: Self) -> Bool {
         pid == other.pid && windowID == other.windowID && path == other.path && view == other.view
@@ -36,8 +56,8 @@ enum FinderBridgeError: Error, Equatable, LocalizedError {
         case .unavailable: return NSLocalizedString("Open a Finder window and make it active.", comment: "")
         case .noDirectory: return NSLocalizedString("This location has no single folder path.", comment: "")
         case .permission: return NSLocalizedString("Allow access to Finder under Automation in System Settings.", comment: "")
-        case .folderAccess: return NSLocalizedString("Unable to open this folder. Check its permissions.", comment: "")
-        case .navigationTimeout: return NSLocalizedString("Opening the folder timed out. Check the current location in Finder.", comment: "")
+        case .folderAccess: return NSLocalizedString("Unable to access this location. Check its permissions.", comment: "")
+        case .navigationTimeout: return NSLocalizedString("Navigation timed out. Check the current location in Finder.", comment: "")
         case .timeout: return NSLocalizedString("Finder is taking longer than expected. Try again shortly.", comment: "")
         case .system: return NSLocalizedString("Unable to confirm the Finder location. Try again.", comment: "")
         }
@@ -86,13 +106,14 @@ enum FinderBridge {
             deadline = ProcessInfo.processInfo.systemUptime + 2.0
         }
 
-        func send(_ command: StaticString, _ specifier: Desc, value: Desc? = nil) throws -> Desc {
+        func send(_ command: StaticString, _ specifier: Desc, value: Desc? = nil, requestedType: Desc? = nil) throws -> Desc {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw FinderBridgeError.timeout }
             let event = Desc(eventClass: code("core"), eventID: code(command), targetDescriptor: address,
                              returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
             event.setParam(specifier, forKeyword: keyDirectObject)
             if let value { event.setParam(value, forKeyword: keyAEData) }
+            if let requestedType { event.setParam(requestedType, forKeyword: keyAERequestedType) }
             do {
                 let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: remaining)
                 if let error = reply.paramDescriptor(forKeyword: keyErrorNumber), error.int32Value != 0 {
@@ -130,61 +151,73 @@ enum FinderBridge {
         /// Finder exposes the selection on the frontmost Finder window through
         /// an application property. The caller brackets this read with front
         /// window IDs. Only resolve a URL from the captured item specifier.
-        private func selectedItem(in directory: URL, view: FinderView) throws -> FinderSelection? {
-            guard view == .list || view == .icon else { return nil }
+        private func selectedItems(in directory: URL, view: FinderView) throws -> [FinderSelection] {
+            guard view != .other else { return [] }
             let specifier = try property("sele", of: .null())
             let selection = try send("getd", specifier)
             guard selection.descriptorType == typeAEList else { throw FinderBridgeError.changed }
-            guard selection.numberOfItems == 1 else { return nil }
-            guard let item = selection.atIndex(1), item.descriptorType == typeObjectSpecifier else {
-                throw FinderBridgeError.changed
-            }
-            var kind = item.forKeyword(code("want"))?.typeCodeValue
-            if kind == nil || kind == code("cobj") {
-                kind = try send("getd", property("pcls", of: item)).typeCodeValue
-            }
-            let selectionKind: FinderSelectionKind
-            switch kind {
-            case code("cfol"):
-                selectionKind = .folder
-            case code("cdis"), code("ctnr"), code("ccmp"):
-                return nil
-            case code("docf"), code("file"), code("alia"), code("appf"),
-                 code("inlf"), code("clpf"), code("pack"):
-                selectionKind = .file
-            default:
-                throw FinderBridgeError.changed
-            }
+            let count = selection.numberOfItems
+            guard count > 0 else { return [] }
 
-            guard let text = try send("getd", property("pURL", of: item)).stringValue,
-                  let itemURL = URL(string: text), itemURL.isFileURL,
-                  itemURL.host == nil || itemURL.host == "" || itemURL.host == "localhost" else {
+            // Ask Finder for all URLs in one send. Coercing to aliases instead
+            // would return a symlink's destination rather than the selected link.
+            let urls = try send("getd", specifier, requestedType: Desc(typeCode: typeFileURL))
+            guard urls.descriptorType == typeAEList, urls.numberOfItems == count else {
                 throw FinderBridgeError.changed
             }
-            // A list can expose an item under one of its expanded subfolders.
-            let base = directory.pathComponents
-            let parts = itemURL.pathComponents
-            let belongsToDirectory = parts.count > base.count && parts.starts(with: base)
-                && (view == .list || parts.count == base.count + 1)
-            if !belongsToDirectory {
-                // Finder merges system and user-installed apps into /Applications.
-                // Check the captured item's Finder container when its on-disk parent
-                // differs. The path we copy still comes from the selected item's URL.
-                guard kind == code("appf"), directory.path == "/Applications",
-                      itemURL.deletingLastPathComponent().path == "/System/Applications"
-                else { throw FinderBridgeError.changed }
-                let container = try property("ctnr", of: item)
-                guard let text = try send("getd", property("pURL", of: container)).stringValue,
-                      let parent = URL(string: text), parent.isFileURL,
-                      parent.host == nil || parent.host == "" || parent.host == "localhost",
-                      parent.pathComponents == base else { throw FinderBridgeError.changed }
+            var captured: [FinderSelection] = []
+            captured.reserveCapacity(count)
+            for index in 1...count {
+                guard let item = selection.atIndex(index), item.descriptorType == typeObjectSpecifier,
+                      let descriptor = urls.atIndex(index), descriptor.descriptorType == typeFileURL,
+                      let url = descriptor.fileURLValue, url.isFileURL,
+                      url.host == nil || url.host == "" || url.host == "localhost" else {
+                    throw FinderBridgeError.changed
+                }
+                var kind = item.forKeyword(code("want"))?.typeCodeValue
+                if kind == nil || kind == code("cobj") {
+                    kind = try send("getd", property("pcls", of: item)).typeCodeValue
+                }
+                let selectionKind: FinderSelectionKind
+                switch kind {
+                case code("cfol"), code("cdis"): selectionKind = .folder
+                case code("docf"), code("file"), code("alia"), code("appf"),
+                     code("inlf"), code("clpf"), code("pack"): selectionKind = .file
+                default: throw FinderBridgeError.changed
+                }
+                guard try belongsToWindow(url, kind: kind, item: item, directory: directory,
+                                          view: view, singleFolder: count == 1 && selectionKind == .folder) else {
+                    throw FinderBridgeError.changed
+                }
+                captured.append(FinderSelection(kind: selectionKind, path: url.path))
             }
-
+            // Compare each captured object, not just the count: users may
+            // replace one file with a different file between Apple events.
             let checked = try send("getd", specifier)
-            guard checked.descriptorType == typeAEList, checked.numberOfItems == 1,
-                  let current = checked.atIndex(1), current.descriptorType == typeObjectSpecifier,
-                  current.data == item.data else { throw FinderBridgeError.changed }
-            return FinderSelection(kind: selectionKind, path: itemURL.path)
+            guard checked.descriptorType == typeAEList, checked.numberOfItems == count,
+                  (1...count).allSatisfy({ checked.atIndex($0)?.data == selection.atIndex($0)?.data }) else {
+                throw FinderBridgeError.changed
+            }
+            return captured
+        }
+
+        private func belongsToWindow(_ url: URL, kind: OSType?, item: Desc, directory: URL,
+                                     view: FinderView, singleFolder: Bool) throws -> Bool {
+            let base = directory.pathComponents
+            let parts = url.pathComponents
+            // Finder sets the window target to the selected folder in column
+            // view. Expanded rows and visible columns can also show descendants.
+            if view == .column && singleFolder && parts == base { return true }
+            if parts.count > base.count && parts.starts(with: base) &&
+                (view == .list || view == .column || parts.count == base.count + 1) { return true }
+            // Finder merges system and user-installed apps into /Applications.
+            guard kind == code("appf"), directory.path == "/Applications",
+                  url.deletingLastPathComponent().path == "/System/Applications" else { return false }
+            let container = try property("ctnr", of: item)
+            guard let text = try send("getd", property("pURL", of: container)).stringValue,
+                  let parent = URL(string: text), parent.isFileURL,
+                  parent.host == nil || parent.host == "" || parent.host == "localhost" else { return false }
+            return parent.pathComponents == base
         }
 
         func read(includingSelection: Bool = true) throws -> FinderReading {
@@ -223,7 +256,7 @@ enum FinderBridge {
                   url.host == nil || url.host == "" || url.host == "localhost",
                   url.path.hasPrefix("/"), url.pathExtension.lowercased() != "savedsearch"
             else { throw FinderBridgeError.noDirectory }
-            let selected = includingSelection ? try selectedItem(in: url, view: view) : nil
+            let selected = includingSelection ? try selectedItems(in: url, view: view) : []
             guard try frontID() == id else { throw FinderBridgeError.changed }
             return FinderReading(pid: pid, windowID: id, bounds: bounds, path: url.path, view: view, selection: selected)
         }
@@ -245,9 +278,13 @@ enum FinderBridge {
         try Connection().read()
     }
 
-    static func navigate(from expected: FinderReading, to path: String) throws {
+    static func navigate(from expected: FinderReading, to path: String, revealFile: Bool = false) throws {
         let deadline = ProcessInfo.processInfo.systemUptime + navigationLimit
-        let request = NavigationRequest(expected: expected, destination: path, deadline: deadline)
+        // Only context participates in navigation checks. A large selection must not
+        // inflate the bounded request sent to the local helper.
+        let context = FinderReading(pid: expected.pid, windowID: expected.windowID, bounds: expected.bounds,
+                                    path: expected.path, view: expected.view)
+        let request = NavigationRequest(expected: context, destination: path, revealFile: revealFile, deadline: deadline)
         let data = try PropertyListEncoder().encode(request)
         guard data.count <= payloadLimit, let executable = Bundle.main.executableURL else {
             throw FinderBridgeError.unavailable
@@ -265,6 +302,7 @@ enum FinderBridge {
     private struct NavigationRequest: Codable {
         let expected: FinderReading
         let destination: String
+        let revealFile: Bool
         let deadline: TimeInterval
     }
 
@@ -385,13 +423,23 @@ enum FinderBridge {
             guard permission(prompt: false) == noErr else { return NavigationExit.permission.rawValue }
             // Use the helper's own ordinary filesystem authorization for the
             // destination as well. Retain this descriptor throughout the send.
-            let fd = open(request.destination, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            let url = URL(fileURLWithPath: request.destination, isDirectory: !request.revealFile)
+            let container = request.revealFile ? url.deletingLastPathComponent().path : request.destination
+            let fd = open(container, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard fd >= 0 else { return NavigationExit.folderAccess.rawValue }
             defer { close(fd) }
             guard faccessat(fd, ".", R_OK | X_OK, 0) == 0 else { return NavigationExit.folderAccess.rawValue }
             var volume = statfs()
             guard fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else {
                 return NavigationExit.folderAccess.rawValue
+            }
+            if request.revealFile {
+                var item = stat()
+                var itemVolume = statfs()
+                guard fstatat(fd, url.lastPathComponent, &item, 0) == 0,
+                      item.st_mode & S_IFMT != S_IFDIR,
+                      statfs(request.destination, &itemVolume) == 0,
+                      itemVolume.f_flags & UInt32(MNT_LOCAL) != 0 else { return NavigationExit.folderAccess.rawValue }
             }
             let expected = request.expected
             let finder = try Connection()
@@ -401,9 +449,12 @@ enum FinderBridge {
             let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard foreground == expected.pid || foreground == parent else { return NavigationExit.changed.rawValue }
             guard ProcessInfo.processInfo.systemUptime < request.deadline else { return NavigationExit.timeout.rawValue }
-            let target = try property("fvtg", of: finder.window(id: expected.windowID))
-            let url = URL(fileURLWithPath: request.destination, isDirectory: true)
-            _ = try finder.send("setd", target, value: Desc(fileURL: url))
+            if request.revealFile {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } else {
+                let target = try property("fvtg", of: finder.window(id: expected.windowID))
+                _ = try finder.send("setd", target, value: Desc(fileURL: url))
+            }
             return NavigationExit.success.rawValue
         } catch let error as FinderBridgeError {
             switch error {

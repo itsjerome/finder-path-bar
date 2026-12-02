@@ -4,17 +4,18 @@ extension CopyText {
     static let copy = NSLocalizedString("Copy Folder Path", comment: "")
     static let copyFile = NSLocalizedString("Copy File Path", comment: "")
     static let copySelectedFolder = NSLocalizedString("Copy Selected Folder Path", comment: "")
+    static let copyPaths = NSLocalizedString("Copy Paths", comment: "")
+    static let optionCopy = NSLocalizedString("Option-click to copy the containing folder path.", comment: "")
     static let copied = NSLocalizedString("Copied", comment: "")
     static let go = NSLocalizedString("Go", comment: "")
     static let reading = NSLocalizedString("Reading location…", comment: "")
     static let navigating = NSLocalizedString("Opening…", comment: "")
-    static let editor = NSLocalizedString("Folder path", comment: "")
-    static let noRoom = NSLocalizedString("Move the Finder window up or make it smaller to show the path bar below it.", comment: "")
+    static let editor = NSLocalizedString("File or folder path", comment: "")
+    static let noRoom = NSLocalizedString("Make more of the Finder window visible to show the path bar.", comment: "")
     static let unavailable = NSLocalizedString("This location has no single folder path.", comment: "")
-    static let view = NSLocalizedString("Switch to list or icon view to use the path bar.", comment: "")
+    static let view = NSLocalizedString("This Finder view does not support a path bar.", comment: "")
     static let ready = NSLocalizedString("Following the current Finder folder", comment: "")
     static let changed = NSLocalizedString("The Finder location changed. Try again.", comment: "")
-    static let verifyFailed = NSLocalizedString("Checking which folder Finder opened…", comment: "")
 }
 
 private final class AttachedPanel: NSPanel {
@@ -45,10 +46,16 @@ private final class PathFieldEditor: NSTextView {
     var onInvalidPaste: (() -> Void)?
     override func paste(_ sender: Any?) { pasteAsPlainText(sender) }
     override func pasteAsPlainText(_ sender: Any?) {
-        if let text = NSPasteboard.general.string(forType: .string),
-           text.rangeOfCharacter(from: .newlines) != nil {
-            onInvalidPaste?()
-            return
+        if let text = NSPasteboard.general.string(forType: .string) {
+            let line = text.trimmingCharacters(in: .newlines)
+            if line.rangeOfCharacter(from: .newlines) != nil || line.utf8.contains(0) {
+                onInvalidPaste?()
+                return
+            }
+            if line != text {
+                insertText(line, replacementRange: selectedRange())
+                return
+            }
         }
         super.pasteAsPlainText(sender)
     }
@@ -63,7 +70,7 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let errorLabel = NSTextField(labelWithString: "")
     private var editing = false
     var onEdit: (() -> Void)?
-    var onCopy: (() -> Void)?
+    var onCopy: ((Bool) -> Void)?
     var onGo: ((String) -> Void)?
     var onCancel: (() -> Void)?
     var onLostKey: (() -> Void)?
@@ -114,7 +121,7 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         action.controlSize = .small
         action.cell?.lineBreakMode = .byTruncatingTail
         action.allowsExpansionToolTips = true
-        let actionTitles = [CopyText.copy, CopyText.copyFile, CopyText.copySelectedFolder,
+        let actionTitles = [CopyText.copy, CopyText.copyFile, CopyText.copySelectedFolder, CopyText.copyPaths,
                             CopyText.copied, CopyText.go, CopyText.navigating]
         let buttonWidth = actionTitles.reduce(CGFloat(72)) { width, title in
             action.title = title
@@ -164,6 +171,10 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
     private var collapsedError: NSLayoutConstraint?
 
+    func setInset(_ inset: Bool) {
+        if window.hasShadow != inset { window.hasShadow = inset }
+    }
+
     func place(_ frame: CGRect) {
         if window.frame != frame { window.setFrame(frame, display: true) }
         if !window.isVisible { window.orderFrontRegardless() }
@@ -177,12 +188,15 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         path.title = ""
         path.toolTip = nil
     }
-    func display(_ value: String, available: Bool, selectionKind: FinderSelectionKind? = nil, copied: Bool = false) {
+    func display(_ value: String, available: Bool, selection: [FinderSelection] = [], copied: Bool = false) {
         let copyTitle: String
-        switch selectionKind {
-        case .file: copyTitle = CopyText.copyFile
-        case .folder: copyTitle = CopyText.copySelectedFolder
-        case nil: copyTitle = CopyText.copy
+        if selection.count > 1 { copyTitle = CopyText.copyPaths }
+        else {
+            switch selection.first?.kind {
+            case .file: copyTitle = CopyText.copyFile
+            case .folder: copyTitle = CopyText.copySelectedFolder
+            case nil: copyTitle = CopyText.copy
+            }
         }
         let title = copied ? CopyText.copied : copyTitle
         if !editing, field.isHidden, path.title == value, action.title == title,
@@ -199,6 +213,7 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         path.isEnabled = available
         action.title = title
         action.isEnabled = available
+        action.toolTip = available && !selection.isEmpty ? CopyText.optionCopy : nil
     }
     func edit(_ value: String) {
         editing = true
@@ -208,6 +223,7 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         field.isHidden = false
         field.stringValue = value
         action.title = CopyText.go
+        action.toolTip = nil
         action.isEnabled = true
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(field)
@@ -250,7 +266,8 @@ final class PathBarPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
     @objc private func clickedPath() { onEdit?() }
     @objc private func clickedAction() {
-        if editing { onGo?(field.stringValue) } else { onCopy?() }
+        if editing { onGo?(field.stringValue) }
+        else { onCopy?(NSApp.currentEvent?.modifierFlags.contains(.option) == true) }
     }
     @objc private func lostKey() { if editing { onLostKey?() } }
 }

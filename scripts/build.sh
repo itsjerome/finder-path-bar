@@ -12,11 +12,21 @@ candidate="$staging/FinderPathBar.app"
 mkdir -p "$candidate/Contents/MacOS"
 
 minimum_version="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' Info.plist)"
-/usr/bin/xcrun swiftc -swift-version 5 -O \
-    -module-cache-path "$output/ModuleCache" \
-    -target "$(uname -m)-apple-macosx$minimum_version" \
-    -module-name FinderPathBar \
-    Sources/*.swift -o "$candidate/Contents/MacOS/FinderPathBar"
+case "${1:-}" in
+    "") architectures=("$(uname -m)") ;;
+    --universal) architectures=(arm64 x86_64) ;;
+    *) echo "Usage: $0 [--universal]" >&2; exit 2 ;;
+esac
+parts=()
+for arch in "${architectures[@]}"; do
+    part="$staging/FinderPathBar-$arch"
+    /usr/bin/xcrun swiftc -swift-version 5 -O \
+        -module-cache-path "$output/ModuleCache" \
+        -target "$arch-apple-macosx$minimum_version" \
+        -module-name FinderPathBar Sources/*.swift -o "$part"
+    parts+=("$part")
+done
+/usr/bin/lipo -create "${parts[@]}" -output "$candidate/Contents/MacOS/FinderPathBar"
 /usr/bin/plutil -lint Info.plist FinderPathBar.entitlements Resources/*.lproj/*.strings
 cp Info.plist "$candidate/Contents/Info.plist"
 mkdir -p "$candidate/Contents/Resources"

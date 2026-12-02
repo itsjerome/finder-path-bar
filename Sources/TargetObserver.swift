@@ -187,18 +187,32 @@ enum TargetObserver {
         return (id, windows.dropFirst().contains(where: sameBounds))
     }
 
-    /// AX/Quartz uses the upper left of the menu-bar display. AppKit uses its lower left.
-    static func panelFrame(for bounds: CGRect, screens: [NSScreen]) -> CGRect? {
-        guard let main = screens.first else { return nil }
-        return panelFrame(for: bounds, primaryTop: main.frame.maxY, visibleFrames: screens.map(\.visibleFrame))
+    struct PanelPlacement: Equatable {
+        let frame: CGRect
+        let insideWindow: Bool
     }
 
-    static func panelFrame(for bounds: CGRect, primaryTop: CGFloat, visibleFrames: [CGRect]) -> CGRect? {
-        let bottom = primaryTop - bounds.maxY
-        let bar = CGRect(x: bounds.minX + 8, y: bottom - 4 - 36, width: bounds.width - 16, height: 36)
-        let band = CGRect(x: bar.minX, y: bar.minY, width: bar.width, height: 41)
-        guard bar.width >= 160, visibleFrames.contains(where: { $0.contains(band) }) else { return nil }
-        return bar
+    /// AX/Quartz uses the upper left of the menu-bar display. AppKit uses its lower left.
+    static func placement(for bounds: CGRect, screens: [NSScreen]) -> PanelPlacement? {
+        guard let primary = screens.first else { return nil }
+        return placement(for: bounds, primaryTop: primary.frame.maxY, visibleFrames: screens.map(\.visibleFrame))
+    }
+
+    static func placement(for bounds: CGRect, primaryTop: CGFloat, visibleFrames: [CGRect]) -> PanelPlacement? {
+        let window = CGRect(x: bounds.minX, y: primaryTop - bounds.maxY,
+                            width: bounds.width, height: bounds.height)
+        // A straddling window belongs to the display showing the largest part of it.
+        let candidates = visibleFrames.map { (screen: $0, overlap: $0.intersection(window)) }
+            .filter { !$0.overlap.isEmpty }
+        guard let best = candidates.max(by: {
+            $0.overlap.width * $0.overlap.height < $1.overlap.width * $1.overlap.height
+        }), best.overlap.width >= 176 else { return nil }
+
+        let inset = window.minY - best.screen.minY < 40
+        let y = inset ? best.overlap.minY + 4 : window.minY - 40
+        let frame = CGRect(x: best.overlap.minX + 8, y: y, width: best.overlap.width - 16, height: 36)
+        guard best.screen.contains(frame), !inset || best.overlap.contains(frame) else { return nil }
+        return PanelPlacement(frame: frame, insideWindow: inset)
     }
 
     /// Called on main. Registration runs separately so a busy Finder does not block input.

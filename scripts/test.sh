@@ -18,4 +18,5 @@ check input Sources/FolderInput.swift
 check geometry Sources/TargetObserver.swift
 check generation Sources/RequestGeneration.swift
 check folder-worker Sources/FolderInput.swift Sources/FolderCheck.swift
+check selection Sources/FinderBridge.swift
 check navigation-timeout Sources/FinderBridge.swift

@@ -6,8 +6,6 @@ struct Binding {
     let window: FinderAXTarget
     let location: FinderReading
 
-    var copyPath: String { location.selection?.path ?? location.path }
-
     func sameCopyTarget(_ other: Binding) -> Bool {
         sameTarget(other) && location.selection == other.location.selection
     }
@@ -37,6 +35,7 @@ struct Binding {
 
 final class Controller: NSObject, NSApplicationDelegate {
     private let menu = StatusMenu()
+    private let shortcuts = KeyboardShortcuts()
     private let bar = PathBarPanel()
     private let worker = DispatchQueue(label: "FinderPathBar.read", qos: .userInitiated)
     private let fileWorker = DispatchQueue(label: "FinderPathBar.validate", qos: .userInitiated)
@@ -75,9 +74,24 @@ final class Controller: NSObject, NSApplicationDelegate {
             self.invalidate(self.paused ? CopyText.paused : CopyText.checking)
             self.refresh()
         }
+        menu.onShortcuts = { [weak self] in
+            guard let self else { return }
+            self.shortcuts.configure()
+            self.refresh()
+        }
+        shortcuts.onAction = { [weak self] action in
+            guard let self, self.authorized, !self.paused, self.editing == nil,
+                  self.binding != nil, self.bar.window.isVisible,
+                  self.currentPID() != nil else { return }
+            switch action {
+            case .copy: self.checkAction(.copy())
+            case .edit: self.checkAction(.edit)
+            }
+        }
+        shortcuts.onConflict = { [weak self] conflict in self?.menu.setShortcutConflict(conflict) }
         menu.onRecheck = { [weak self] in self?.checkPermissions(prompt: false) }
         menu.onHelp = { [weak self] in self?.help() }
-        bar.onCopy = { [weak self] in self?.checkAction(.copy) }
+        bar.onCopy = { [weak self] browsingFolder in self?.checkAction(.copy(browsingFolder: browsingFolder)) }
         bar.onEdit = { [weak self] in self?.checkAction(.edit) }
         bar.onCancel = { [weak self] in self?.checkAction(.cancel) }
         bar.onGo = { [weak self] in self?.submit($0) }
@@ -115,6 +129,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             log.info("Status: \(message, privacy: .public)")
             lastMessage = message
         }
+        shortcuts.setAvailable(message == CopyText.ready && !acting && editing == nil && binding != nil && bar.window.isVisible)
         menu.update(message, paused: paused)
     }
 
@@ -330,11 +345,13 @@ final class Controller: NSObject, NSApplicationDelegate {
     private func render(_ new: Binding) {
         retryAt = .distantPast
         retryDelay = 1
-        guard let frame = TargetObserver.panelFrame(for: new.window.quartzBounds, screens: NSScreen.screens) else {
+        guard let placement = TargetObserver.placement(for: new.window.quartzBounds, screens: NSScreen.screens) else {
             invalidate(CopyText.noRoom)
             return
         }
-        guard new.location.view == .list || new.location.view == .icon else {
+        let frame = placement.frame
+        bar.setInset(placement.insideWindow)
+        guard new.location.view != .other else {
             invalidate(CopyText.view, showNoticeAt: frame)
             return
         }
@@ -351,7 +368,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         operationNotice = nil
         if binding?.sameCopyTarget(new) != true { copiedUntil = .distantPast }
         binding = new
-        bar.display(new.copyPath, available: true, selectionKind: new.location.selection?.kind, copied: copiedUntil > Date())
+        bar.display(new.location.displayedPath, available: true, selection: new.location.selection, copied: copiedUntil > Date())
         bar.place(frame)
         say(CopyText.ready)
     }
@@ -383,9 +400,10 @@ final class Controller: NSObject, NSApplicationDelegate {
         if !AXIsProcessTrusted() || (error as? FinderBridgeError) == .permission { checkPermissions(prompt: false) }
     }
 
-    private enum Action { case edit, copy, cancel, go(String) }
+    private enum Action { case edit, copy(browsingFolder: Bool = false), cancel, go(PathDestination) }
     private func checkAction(_ action: Action) {
         guard !paused, !acting, let pid = currentPID(), let previous = editing ?? binding else { return }
+        shortcuts.setAvailable(false)
         generation.advance()
         let version = generation.current
         acting = true
@@ -405,16 +423,19 @@ final class Controller: NSObject, NSApplicationDelegate {
                 if case .copy = action, !previous.sameCopyTarget(fresh) { throw FinderBridgeError.changed }
                 let allowed = DispatchQueue.main.sync {
                     self.generation.accepts(version) && self.currentPID() == pid && self.bar.window.isVisible &&
-                    TargetObserver.panelFrame(for: fresh.window.quartzBounds, screens: NSScreen.screens) == frame
+                    TargetObserver.placement(for: fresh.window.quartzBounds, screens: NSScreen.screens)?.frame == frame
                 }
                 guard allowed else { throw TargetIssue.unconfirmed }
                 if case let .go(destination) = action {
-                    try FinderBridge.navigate(from: fresh.location, to: destination)
+                    try FinderBridge.navigate(from: fresh.location, to: destination.path, revealFile: !destination.isDirectory)
+                    // A native file reveal can reuse another Finder window and its selection
+                    // updates asynchronously. Let the normal observer bind to that window.
+                    if !destination.isDirectory { return fresh }
                     let actual = try Binding.read(pid: pid)
                     guard actual.location.windowID == fresh.location.windowID,
                           actual.location.pid == pid,
                           URL(fileURLWithPath: actual.location.path).standardizedFileURL.path ==
-                          URL(fileURLWithPath: destination).standardizedFileURL.path else { throw FinderBridgeError.changed }
+                          URL(fileURLWithPath: destination.path).standardizedFileURL.path else { throw FinderBridgeError.changed }
                     return actual
                 }
                 return fresh
@@ -430,10 +451,10 @@ final class Controller: NSObject, NSApplicationDelegate {
                 switch result {
                 case .success(let fresh):
                     switch action {
-                    case .copy:
+                    case .copy(let browsingFolder):
                         let board = NSPasteboard.general
                         board.clearContents()
-                        if board.setString(fresh.copyPath, forType: .string) {
+                        if board.setString(fresh.location.clipboardText(browsingFolder: browsingFolder), forType: .string) {
                             self.copiedUntil = Date().addingTimeInterval(1)
                         }
                         self.render(fresh)
@@ -463,7 +484,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         generation.advance()
         let version = generation.current
         fileWorker.async {
-            let result = Result { try FolderCheck.validate(input) }
+            let result = Result { try FolderCheck.validate(input, relativeTo: original.location.path) }
             DispatchQueue.main.async {
                 guard self.generation.accepts(version), self.editing?.sameTarget(original) == true else { return }
                 self.acting = false

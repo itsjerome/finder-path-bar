@@ -40,8 +40,8 @@ import Darwin
 
         // Real helper, same executable and deliberately expired payload. It must
         // reject the request before any Finder or filesystem access.
-        struct Request: Codable { let expected: FinderReading; let destination: String; let deadline: Double }
-        let bytes = try PropertyListEncoder().encode(Request(expected: fixture, destination: "/b", deadline: start - 1))
+        struct Request: Codable { let expected: FinderReading; let destination: String; let revealFile: Bool; let deadline: Double }
+        let bytes = try PropertyListEncoder().encode(Request(expected: fixture, destination: "/b", revealFile: true, deadline: start - 1))
         let child = Process()
         child.executableURL = Bundle.main.executableURL
         child.arguments = ["--navigate-finder"]
