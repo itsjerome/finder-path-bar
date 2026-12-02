@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "Finder Path Bar";
+"NSAppleEventsUsageDescription" = "Finder Path Bar reads the current folder and selected item paths in Finder. When you choose Go, it opens the folder in the same Finder window.";

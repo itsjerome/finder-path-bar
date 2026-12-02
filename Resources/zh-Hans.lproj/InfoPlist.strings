@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "Finder 路径栏";
+"NSAppleEventsUsageDescription" = "读取 Finder 当前目录和选中项目的路径。点击「前往」时，在同一 Finder 窗口打开指定文件夹。";
